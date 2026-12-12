@@ -22,6 +22,7 @@ Because the bank keeps its own copy of every image, a meme survives after Slack'
 | an image that only *mentions* the meme bank ("this is why the meme bank is important"), or asks about it ("did this go in the meme bank?") | doesn't bank it: DMs the poster "Want me to bank it?". Reply `yes` or `no` in that DM (or react :bank: on the post) |
 | a meme that's already in the bank | replies "Already in the vault as #7" and doesn't bank it twice (it catches re-screenshots and resized copies too, while a different meme on the same template, with different text, is banked as new) |
 | `hey meme bank, find me the France meme` | searches by meaning, so a Macron or Eiffel Tower meme still counts as "France" |
+| anything else you'd ask a person: `did we bank the one where the girl gets tear-gassed?`, `show us all those memes so we can choose`, `who posted #12?` | Claude answers it, having read the whole catalogue and the last few messages of the conversation (the thread it's asked in, or the channel's last few hours). When the answer turns on what a picture looks like, Claude opens the likeliest few pictures and looks before it answers. So it says plainly when a meme isn't in the vault instead of posting the nearest thing, works out what "those" or "the one Pranish wanted" mean, and posts several memes at once when that's the answer |
 | `hey meme bank, #12` | posts meme 12 |
 | `hey meme bank, random` | dealer's choice |
 | `hey meme bank, stats` | how many memes it has, plus the most common tags |
@@ -45,7 +46,7 @@ Slack ──(Socket Mode, outbound websocket)──► bot (Azure Container Apps
                                                └─ Azure Blob Storage: the images themselves
 ```
 
-Socket Mode lets the bot connect out to Slack, so it needs no public URL, web server, or certificate. Search runs in two steps. Claude reads the whole catalogue and picks the matches by meaning. If Claude can't be reached, a keyword match over the tags, title, and image text takes over.
+Socket Mode lets the bot connect out to Slack, so it needs no public URL, web server, or certificate. Anything that isn't a command goes to Claude with the whole catalogue (cached between questions) and the conversation just before it. Claude writes the reply and picks which memes to post with it, if any. The catalogue is text Claude wrote when each meme was banked, so when a question is about what a picture shows, Claude can ask to see up to four pictures at a time (twice at most) before it answers. If Claude can't be reached, a keyword match over the tags, title, and image text takes over.
 
 ## Setup (about 20 minutes)
 
@@ -106,6 +107,7 @@ A file that's already in the bank is recognised as a duplicate and skipped.
 - **Settings:** edit `.env` and re-run `deploy.ps1` from an up-to-date `main` (it rebuilds the image from your folder too). `ACK_MODE=reaction` makes it react with :bank: without replying in a thread. `DM_TAGS=off` stops the tag DM after each deposit. `MEME_CHANNEL_IDS` takes a comma-separated list if you want more channels.
 - **Models:** `TAG_MODEL` and `SEARCH_MODEL` default to `claude-sonnet-5-5`. Set either to `claude-haiku-5-5` for cheaper tagging or searching.
 - **Cost:** a container app with one small replica running all the time, a storage account holding a few MB, and possibly a Basic container registry created by the cloud build. Expect a few dollars to roughly $20 a month on the Azure side, so check Cost Management after the first week. Claude usage at a channel's meme rate is small: roughly a cent or two per deposit or search.
+- **Retag everything:** `python -m scripts.retag --env-file .env.azure` has Claude catalogue every meme again, like `retag #N` but without posting in Slack. That's worth doing when the tagging prompt improves, since older memes keep the descriptions they were banked with. Add `--dry-run` to see the count and rough cost (about a cent a meme), or `--only 12,40-45` for some of them. Tags people added are kept. Export first if you'd like the old descriptions to hand.
 - **Back up:** `python -m scripts.export --env-file .env.azure` copies the catalogue and every image to `.\memebank-backup`. The scripts reach storage as you, with no key, so be signed in with `az login`.
 - **Remove everything:** export first. The storage account has a delete lock, so see [docs/DEPLOY-AZURE.md](docs/DEPLOY-AZURE.md#12-removing-it) for removing the lock, then `az group delete -n rg-memebank`. This deletes the stored memes too.
 
@@ -117,12 +119,12 @@ memebank/
   config.py     settings from environment variables / .env
   triggers.py   decides deposit vs ask-first vs question, parses commands
   core.py       deposits (download, dedupe, tag, store, acknowledge), "want me to bank it?" DMs, and answers
-  tagger.py     Claude prompts: image -> title/description/text/tags; question -> best matches; loose instruction -> command
+  tagger.py     Claude prompts: image -> title/description/text/tags; question + conversation -> reply and memes to post; loose instruction -> command
   search.py     Claude pick with keyword fallback
   store.py      AzureStore (Table + Blob) and LocalStore (SQLite + folder)
   images.py     download, resize for Claude, perceptual hash for reposts
-  slack_app.py  Bolt event wiring (messages, link-preview edits, :bank: reactions, yes/no answers, which meme "it" is in a thread or DM)
-scripts/        backfill.py, import_local.py, export.py (backup to a folder)
+  slack_app.py  Bolt event wiring (messages, link-preview edits, :bank: reactions, yes/no answers, which meme "it" is in a thread or DM, the conversation before a question)
+scripts/        backfill.py, import_local.py, retag.py (Claude catalogues memes again), export.py (backup to a folder)
 tests/          pytest; test_azure_store.py runs against Azurite with AZURITE=1
 deploy/         deploy.ps1 (Azure resources, settings, secrets), setup-github-deploy.ps1 (one-time Actions sign-in)
 .github/        workflows: test.yml (every push to main and pull request), deploy.yml (after tests pass on main)

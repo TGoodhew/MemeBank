@@ -6,7 +6,8 @@ import anthropic
 import httpx2
 import pytest
 
-from memebank.tagger import FALLBACK_BETA, INTERPRET_SCHEMA, PICK_SCHEMA, TAG_SCHEMA, ClaudeTagger, TaggerError
+from memebank.tagger import (CHAT_SCHEMA, CHAT_SYSTEM, FALLBACK_BETA, INTERPRET_SCHEMA, LOOK_TOOL, MAX_LOOKS, PICK_SCHEMA,
+                             TAG_SCHEMA, ClaudeTagger, TaggerError)
 
 
 class FakeAnthropic:
@@ -95,3 +96,111 @@ def test_a_message_too_long_to_send_whole_is_a_search_without_asking():
     long = "chuck too real on " + "the one with the cat and the ladder, " * 40 + "#12"
     assert len(long) > 1000
     assert tagger(client).interpret(long)["command"] == "search" and client.requests == []
+
+
+def test_converse_caches_the_catalogue_and_sends_the_conversation():
+    client = FakeAnthropic({"reply": "  Here.  ", "show": [7, 7, 3, 1, 2, 4, 5, 6, 8]})
+    t = ClaudeTagger("sk-ant-test", tag_model="claude-haiku-5-5", search_model="claude-sonnet-5-5", client=client)
+    said = t.converse("<@UTONY>", "show us those", ["<@UPRAN>: taxes?", "Meme Bank (you): *#7: Tax*"],
+                      ["#7 | Tax", "#3 | Gov"])
+    req = client.requests[0]
+    assert req["model"] == "claude-sonnet-5-5" and req["output_config"]["format"]["schema"] == CHAT_SCHEMA
+    assert req["system"][0]["text"] == CHAT_SYSTEM and "cache_control" not in req["system"][0]
+    assert req["system"][1] == {"type": "text", "text": "<catalogue>\n#7 | Tax\n#3 | Gov\n</catalogue>",
+                                "cache_control": {"type": "ephemeral"}}
+    content = req["messages"][0]["content"]
+    assert "<conversation>\n<@UPRAN>: taxes?\nMeme Bank (you): *#7: Tax*\n</conversation>" in content
+    assert "<@UTONY> says to you:\n<message>\nshow us those\n</message>" in content
+    assert said == {"reply": "Here.", "show": [7, 3, 1, 2, 4, 5]}  # deduped, at most six
+
+
+def test_converse_with_no_conversation_says_so():
+    client = FakeAnthropic({"reply": "", "show": []})
+    tagger(client).converse("Someone", "hi", [], ["#1 | x"])
+    assert "(nothing recent)" in client.requests[0]["messages"][0]["content"]
+
+
+class LookingAnthropic(FakeAnthropic):
+    """Claude asks to look at some memes (once per entry in looks), then answers."""
+
+    def __init__(self, looks, answer):
+        super().__init__(answer)
+        self.looks = list(looks)
+
+    def create(self, **kw):
+        self.requests.append({**kw, "messages": list(kw["messages"])})  # as it was when sent
+        if self.looks:
+            numbers = self.looks.pop(0)
+            call = SimpleNamespace(type="tool_use", id=f"toolu_{len(self.requests)}", name="look_at_memes",
+                                   input={"numbers": numbers})
+            return SimpleNamespace(stop_reason="tool_use", stop_details=None,
+                                   content=[SimpleNamespace(type="thinking", thinking=""), call])
+        return SimpleNamespace(stop_reason="end_turn", stop_details=None,
+                               content=[SimpleNamespace(type="text", text=json.dumps(self.answer))])
+
+
+def pictures(numbers):
+    return [(n, f"png-{n}".encode(), "image/png") for n in numbers if n < 50]
+
+
+def test_claude_looks_at_the_pictures_before_answering():
+    client = LookingAnthropic([[7, 3, 7]], {"reply": "Not that one; #3 is close.", "show": [3]})
+    said = tagger(client).converse("<@UTONY>", "did we bank the tear gas one?", [], ["#7 | x", "#3 | y"],
+                                   look=pictures)
+    assert said == {"reply": "Not that one; #3 is close.", "show": [3]}
+    first, second = client.requests
+    assert first["tools"] == [LOOK_TOOL] and second["tools"] == [LOOK_TOOL]
+    sent_back = second["messages"][1]
+    assert sent_back["role"] == "assistant"
+    assert [b.type for b in sent_back["content"]] == ["thinking", "tool_use"]  # whole: thinking kept
+    result = second["messages"][2]["content"][0]
+    assert result["tool_use_id"] == "toolu_1" and "is_error" not in result
+    kinds = [(b["type"], b.get("text")) for b in result["content"]]
+    assert kinds == [("text", "#7:"), ("image", None), ("text", "#3:"), ("image", None)]  # #7 once
+    assert result["content"][1]["source"] == {"type": "base64", "media_type": "image/png", "data": "cG5nLTc="}
+
+
+def test_without_a_way_to_look_there_is_no_tool():
+    client = FakeAnthropic({"reply": "hi", "show": []})
+    tagger(client).converse("Someone", "hi", [], ["#1 | x"])
+    assert "tools" not in client.requests[0]
+
+
+def test_numbers_not_in_the_bank_are_an_error_claude_can_fix():
+    client = LookingAnthropic([[99]], {"reply": "", "show": []})
+    tagger(client).converse("Someone", "the beret one", [], ["#1 | x"], look=pictures)
+    result = client.requests[1]["messages"][2]["content"][0]
+    assert result["is_error"] is True and result["content"][0]["text"] == "Not in the bank: #99"
+
+
+def test_after_the_last_look_claude_has_to_answer():
+    client = LookingAnthropic([[1]] * MAX_LOOKS, {"reply": "", "show": []})
+    tagger(client).converse("Someone", "x", [], ["#1 | x"], look=pictures)
+    assert ["tool_choice" in r for r in client.requests] == [False] * MAX_LOOKS + [True]
+    final = client.requests[-1]
+    assert final["tool_choice"] == {"type": "none"} and final["tools"] == [LOOK_TOOL]  # still listed: earlier turns used it
+    last = final["messages"][-1]["content"][0]["content"][-1]
+    assert last == {"type": "text", "text": "No more looks: answer now."}
+    greedy = LookingAnthropic([[1]] * (MAX_LOOKS + 1), {"reply": "", "show": []})
+    with pytest.raises(TaggerError, match="kept looking"):
+        tagger(greedy).converse("Someone", "x", [], ["#1 | x"], look=pictures)
+
+
+def test_asking_to_see_nothing_ends_the_looking():
+    client = LookingAnthropic([[]], {"reply": "That's #76.", "show": [76]})
+    said = tagger(client).converse("Someone", "the cowboy hat one", [], ["#76 | x"], look=pictures)
+    assert said == {"reply": "That's #76.", "show": [76]}
+    result = client.requests[1]["messages"][2]["content"][0]
+    assert "is_error" not in result
+    assert [b["text"] for b in result["content"]] == ["No numbers, so nothing to look at.", "No more looks: answer now."]
+    assert client.requests[1]["tool_choice"] == {"type": "none"}
+
+
+def test_pictures_that_wont_load_are_an_error_not_a_crash():
+    def broken(numbers):
+        raise OSError("blob storage down")
+
+    client = LookingAnthropic([[1]], {"reply": "Can't see it right now.", "show": []})
+    said = tagger(client).converse("Someone", "x", [], ["#1 | x"], look=broken)
+    result = client.requests[1]["messages"][2]["content"][0]
+    assert result["is_error"] is True and said["reply"] == "Can't see it right now."
