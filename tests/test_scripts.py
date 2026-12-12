@@ -1,4 +1,4 @@
-"""The backfill and import scripts, with Slack and Claude faked out."""
+"""The backfill, import and retag scripts, with Slack and Claude faked out."""
 import sys
 from datetime import datetime, timezone
 
@@ -6,7 +6,8 @@ import pytest
 
 from memebank.core import MemeBank
 from memebank.store import LocalStore
-from scripts import backfill, import_local
+from memebank.tagger import Tags, TaggerError
+from scripts import backfill, import_local, retag
 from test_memebank import FakeClient, FakeTagger, png, slack_msg
 
 
@@ -125,3 +126,70 @@ def test_import_reports_each_file_as_it_goes_so_a_later_failure_doesnt_hide_earl
     with pytest.raises(FileNotFoundError):
         import_local.main()
     assert "new       #1" in capsys.readouterr().out  # printed before the second file failed
+
+
+# ---------------------------------------------------------------- retag
+def _banked(bank, n):
+    for seed in range(1, n + 1):
+        bank.deposit_bytes(png(seed), f"local:{seed}", caption="for the meme bank")
+
+
+def test_retag_numbers_take_ranges():
+    assert retag.parse_numbers("12, 40-42,7") == {7, 12, 40, 41, 42}
+
+
+def test_retag_rewrites_claudes_tags_and_keeps_peoples(bank, capsys):
+    _banked(bank, 3)
+    m = bank.store.get(2)
+    m.extra_tags = ["cabin trip"]
+    bank.store.put(m, None)
+    forgotten = bank.store.get(3)
+    forgotten.withdrawn_at = "2026-12-01T00:00:00+00:00"
+    bank.store.put(forgotten, None)
+    bank.tagger.by_caption = {"meme bank": Tags("Girl in tear gas", "A girl is hit by tear gas.", "", ["tear gas"])}
+    counts = retag.retag_all(bank)
+    assert counts == {"retagged": 2, "failed": 0, "gone": 0, "planned": 2}  # the forgotten #3 is left alone
+    m = bank.store.get(2)
+    assert (m.title, m.description, m.all_tags) == ("Girl in tear gas", "A girl is hit by tear gas.",
+                                                    ["tear gas", "cabin trip"])
+    assert bank.store.get(3, include_withdrawn=True).title == "Generic meme"
+    assert "#2 Generic meme -> Girl in tear gas" in capsys.readouterr().out
+
+
+def test_retag_only_some_and_dry_run_changes_nothing(bank, capsys):
+    _banked(bank, 3)
+    bank.tagger.by_caption = {"meme bank": Tags("New", "New.", "", ["new"])}
+    counts = retag.retag_all(bank, only={1, 3}, dry_run=True)
+    assert counts["planned"] == 2 and bank.tagger.tag_calls == 3  # the three deposits only
+    assert "Would retag 2 memes (about $0.02): #1, #3" in capsys.readouterr().out
+    retag.retag_all(bank, only={1, 3})
+    assert [m.title for m in bank.store.all()] == ["New", "Generic meme", "New"]
+
+
+def test_a_meme_that_fails_doesnt_stop_the_rest(bank, capsys):
+    _banked(bank, 2)
+    real = bank.tagger.tag
+
+    def picky(image, media_type, caption=""):
+        if bank.tagger.tag_calls == 2:  # the first retag (after two deposits)
+            bank.tagger.tag_calls += 1
+            raise TaggerError("Claude declined to catalogue this one, so it isn't banked.")
+        return real(image, media_type, caption)
+
+    bank.tagger.tag = picky
+    counts = retag.retag_all(bank)
+    assert (counts["retagged"], counts["failed"]) == (1, 1)
+    out = capsys.readouterr().out
+    assert "#1 FAILED (Claude declined" in out and "retry with --only 1" in out
+    assert "#2 Generic meme" in out
+
+
+def test_a_meme_forgotten_during_the_run_is_left_alone(bank, monkeypatch):
+    _banked(bank, 2)
+    real_get = bank.store.get
+
+    def forgetful_get(number, include_withdrawn=False):
+        return None if number == 2 else real_get(number, include_withdrawn)
+
+    monkeypatch.setattr(bank.store, "get", forgetful_get)
+    assert retag.retag_all(bank)["gone"] == 1

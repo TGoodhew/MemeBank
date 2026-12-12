@@ -18,6 +18,7 @@ class SpyBank:
     def __init__(self):
         self.deposits, self.asks, self.banked_by, self.confirms, self.said = [], [], [], [], []
         self.abouts = []  # the meme each ask was about ("tag it ..."), or None
+        self.saids, self.conversations = [], []  # the message as written, and what came before it (searches only)
         self.deposit_results = []  # what deposit_message returns
         self.meant = {}  # text -> Command, for what Claude would make of it
         self.understood = []  # what was handed to understand() (where Claude may be asked)
@@ -40,9 +41,12 @@ class SpyBank:
         self.understood.append(rest)
         return self.meant.get(rest) or parse_command(rest)
 
-    def handle_ask(self, client, channel, user, rest, thread_ts=None, about=None, cmd=None):
+    def handle_ask(self, client, channel, user, rest, thread_ts=None, about=None, cmd=None, said="",
+                   conversation=None):
         self.asks.append((channel, user, rest, thread_ts))
         self.abouts.append(about)
+        self.saids.append(said)
+        self.conversations.append(conversation)
 
 
 @pytest.fixture
@@ -697,3 +701,51 @@ def test_a_thread_too_long_to_read_to_the_end_doesnt_trust_what_was_read(app_and
     assert bank.asks == [] and bank.said == []
     send(app, _reply(f"<@{BOT}> retag it", ts="21.0"))
     assert bank.abouts == [None]  # left for the bank to ask which meme
+
+
+# ---------------------------------------------------------------- what Claude sees of the conversation
+def test_a_question_comes_with_the_conversation_before_it(app_and_bank):
+    """"Show us all those memes" means the ones the bank just listed, so Claude gets the messages before it."""
+    app, bank, history = app_and_bank
+    history[None] = [
+        {"ts": "1.0", "user": "UPRAN", "text": f"Hey <@{BOT}> remind me of why we need more government."},
+        {"ts": "2.0", "user": BOT, "text": "*#63: Government taxes inflation gains* deposited by <@UKEVIN>\n"
+                                           "Also in the vault: #77 I'm an idiot  ·  #76 Cowboy Orwell"},
+        {"ts": "3.0", "user": "UTONY", "text": "this one?", "files": IMG},
+        {"ts": "3.5", "user": "UZAK", "text": "joined", "subtype": "channel_join"},
+        {"ts": "9.0", "user": "UZAK", "text": "after the question, so not part of it"},
+    ]
+    bank.banked["slack:F1"] = SimpleNamespace(number=21)
+    send(app, {"type": "message", "channel": "CGEN", "channel_type": "channel", "user": "UTONY", "ts": "4.0",
+               "text": f"Hey <@{BOT}> Show us all those memes so we can choose"})
+    assert bank.saids == ["Hey @Meme Bank Show us all those memes so we can choose"]
+    assert bank.conversations == [[
+        "<@UPRAN>: Hey @Meme Bank remind me of why we need more government.",
+        "Meme Bank (you): *#63: Government taxes inflation gains* deposited by <@UKEVIN>\n"
+        "Also in the vault: #77 I'm an idiot  ·  #76 Cowboy Orwell",
+        "<@UTONY>: this one? [posted an image: banked as #21]",
+    ]]
+
+
+def test_the_message_keeps_who_it_mentions(app_and_bank):
+    app, bank, _ = app_and_bank
+    send(app, {"type": "message", "channel": "CGEN", "channel_type": "channel", "user": "UTONY", "ts": "4.0",
+               "text": f"Hey <@{BOT}> I think <@UPRAN> wanted the tear gas one. Did we bank that?"})
+    assert bank.saids == ["Hey @Meme Bank I think <@UPRAN> wanted the tear gas one. Did we bank that?"]
+
+
+def test_a_question_in_a_thread_comes_with_the_thread(app_and_bank):
+    app, bank, history = app_and_bank
+    history["1.0"] = [{"ts": "1.0", "user": "UPRAN", "text": "need a meme about taxes"},
+                      {"ts": "1.1", "user": "UKEVIN", "text": "the inflation one"}]
+    send(app, {"type": "message", "channel": "CGEN", "channel_type": "channel", "user": "UTONY", "ts": "1.2",
+               "thread_ts": "1.0", "text": "hey meme bank, that one kevin said"})
+    assert bank.conversations == [["<@UPRAN>: need a meme about taxes", "<@UKEVIN>: the inflation one"]]
+
+
+def test_commands_dont_read_the_conversation(app_and_bank):
+    app, bank, history = app_and_bank
+    history[None] = [{"ts": "1.0", "user": "UPRAN", "text": "hi"}]
+    send(app, {"type": "message", "channel": "CGEN", "channel_type": "channel", "user": "UTONY", "ts": "2.0",
+               "text": "hey meme bank, tag #12 cabin trip"})
+    assert bank.conversations == [None]

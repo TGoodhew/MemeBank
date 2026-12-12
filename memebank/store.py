@@ -40,6 +40,9 @@ class Meme:
             bits.append("text: " + self.text_in_image[:200].replace("\n", " "))
         if self.caption:
             bits.append("poster said: " + self.caption[:150].replace("\n", " "))
+        if self.posted_by.startswith("U") or self.posted_at:
+            who = f" by <@{self.posted_by}>" if self.posted_by.startswith("U") else ""
+            bits.append(f"posted{who}" + (f" on {self.posted_at[:10]}" if self.posted_at else ""))
         return " | ".join(bits)
 
 

@@ -17,6 +17,11 @@ SUGGESTED_RE = re.compile(r"Did you mean `hey meme bank, (.+)`\?", re.S)  # its 
 # "Already in the vault as *#12: ...", "Tagged *#12: ...".
 MEME_REF_RE = re.compile(r"\*#(\d+):")
 MAX_THREAD_PAGES = 20  # 200 replies a page: enough for any thread people still reply in
+# What Claude sees of the conversation before a question: the last few messages of the thread it's asked in, or of
+# the channel or DM from the last few hours.
+CONTEXT_MESSAGES = 12
+CONTEXT_HOURS = 6
+CONTEXT_CHARS = 600  # of each message
 # Answers to "want me to bank it?". "please" alone isn't consent ("please don't"), and a no is checked first.
 YES_RE = re.compile(r"\s*(?:please\s+)?(?:y|yes|yep|yeah|yup|sure|ok|okay|bank it|store it|do it|go ahead)\b", re.I)
 # A refusal anywhere in the reply wins: "okay, don't bank it" and "sure, but do not store it" are noes.
@@ -140,7 +145,47 @@ def build_app(cfg, bank: MemeBank) -> App:
                          thread_ts)
                 return
             about = numbers[0] if numbers else None
-        bank.handle_ask(client, channel, user, rest, thread_ts=thread_ts, about=about, cmd=cmd)
+        # Not a command: Claude answers it, so give it the conversation that "those" or "that one" refers to
+        conversation = None
+        if cmd is not None and (cmd.name == "search" or cmd.or_search):
+            conversation = conversation_before(client, event, in_thread)
+        bank.handle_ask(client, channel, user, rest, thread_ts=thread_ts, about=about, cmd=cmd,
+                        said=rest if suggested else readable(text), conversation=conversation)  # (not "yes")
+
+    def readable(text: str) -> str:
+        """A message as Claude should read it: the bot's own mention as its name, everyone else's left as <@U...>,
+        which Claude can write back to mention them."""
+        return re.sub(rf"<@{bot_user_id}(?:\|[^>]*)?>", "@Meme Bank", text or "").strip()
+
+    def conversation_before(client, event, in_thread: bool) -> list[str]:
+        """The messages just before this one, oldest first, as "<@U1>: text" lines: in its thread, or else in the
+        channel or DM over the last CONTEXT_HOURS. Images are noted with their number if they're banked."""
+        channel, ts = event["channel"], event["ts"]
+        try:
+            if in_thread:
+                msgs = thread_before(client, channel, event["thread_ts"], ts)[:CONTEXT_MESSAGES]
+            else:
+                msgs = client.conversations_history(channel=channel, latest=ts, inclusive=False, limit=CONTEXT_MESSAGES,
+                                                    oldest=f"{float(ts) - CONTEXT_HOURS * 3600:.6f}"
+                                                    ).get("messages", [])
+            lines = []
+            for msg in sorted(msgs, key=lambda m: float(m.get("ts", 0)))[-CONTEXT_MESSAGES:]:
+                if msg.get("subtype") in IGNORED_SUBTYPES - {"bot_message"}:
+                    continue
+                mine = by_bot(msg)
+                who = "Meme Bank (you)" if mine else f"<@{msg['user']}>" if msg.get("user") else "A bot"
+                text = readable(msg.get("text", ""))[:CONTEXT_CHARS]
+                pics = [] if mine else images_in(msg, channel)
+                if pics:
+                    found = [bank.store.find_by_source(r.key) for r in pics]
+                    numbers = ", ".join(f"#{m.number}" for m in found if m and not getattr(m, "withdrawn_at", ""))
+                    text += f" [posted {'an image' if len(pics) == 1 else f'{len(pics)} images'}" + (
+                        f": banked as {numbers}]" if numbers else ", not banked]")
+                lines.append(f"{who}: {text}")
+            return lines
+        except Exception:  # noqa: BLE001
+            log.exception("Couldn't read the conversation before %s/%s", channel, ts)
+            return []
 
     def answer_confirm(client, event, in_thread: bool) -> bool:
         """An answer to a "want me to bank it?" DM: a reply in its thread, or a yes/no sent straight into the DM

@@ -1026,3 +1026,92 @@ def test_untag_with_undoes_tag_with(setup):
     assert "doh" in store.get(1).extra_tags
     bank.handle_ask(client, "CGEN", "UTONY", "untag #1 with doh")  # what was tried in Slack
     assert "Removed _doh_" in client.named("chat_postMessage")[-1]["text"] and "doh" not in store.get(1).all_tags
+
+
+# ---------------------------------------------------------------- answering like Claude
+class ChattyTagger(FakeTagger):
+    """A tagger that answers questions itself (ClaudeTagger.converse), as the real one does."""
+
+    def __init__(self, base, answer=None):
+        super().__init__(base.by_caption)
+        self.answer = answer
+        self.converse_calls = []
+
+    def converse(self, asker, message, conversation, catalogue, look=None):
+        self.converse_calls.append((asker, message, conversation, catalogue))
+        self.look = look
+        if self.answer is None:
+            raise RuntimeError("API down")
+        return self.answer
+
+
+@pytest.fixture
+def chatty(setup):
+    bank, store, tagger, client = setup
+    _fill(bank, client)
+    bank.tagger = ChattyTagger(tagger)
+    return bank, store, bank.tagger, client
+
+
+def test_a_question_is_answered_with_the_conversation_and_the_whole_catalogue(chatty):
+    bank, store, tagger, client = chatty
+    tagger.answer = {"reply": "Here you go.", "show": [2]}
+    convo = ["<@UPRAN>: need something French", "Meme Bank (you): *#1: Fidel island socialism*"]
+    bank.handle_ask(client, "CGEN", "UZAK", "that one", said="hey <@UPRAN> look", conversation=convo)
+    asker, message, conversation, catalogue = tagger.converse_calls[0]
+    assert (asker, message, conversation) == ("<@UZAK>", "hey <@UPRAN> look", convo)
+    assert [line.split(" | ")[0] for line in catalogue] == ["#1", "#2"]
+    assert "posted by <@UKEVIN>" in catalogue[1]
+    up = client.named("files_upload_v2")[0]
+    assert up["file"] == png(2) and up["initial_comment"].startswith("Here you go.\n*#2: Baguette diplomacy*")
+    assert "tag #2" in up["initial_comment"]
+
+
+def test_several_memes_go_up_together_in_one_post(chatty):
+    bank, store, tagger, client = chatty
+    tagger.answer = {"reply": "Take your pick.", "show": [2, 1, 99]}  # 99 isn't in the vault: never posted
+    bank.handle_ask(client, "CGEN", "UZAK", "show us all those memes so we can choose")
+    up = client.named("files_upload_v2")[0]
+    assert [f["file"] for f in up["file_uploads"]] == [png(2), png(1)]
+    assert "*#2: Baguette diplomacy*" in up["initial_comment"] and "*#1: Fidel island socialism*" in up["initial_comment"]
+    assert "#99" not in up["initial_comment"]
+
+
+def test_an_answer_with_nothing_to_show_is_just_said(chatty):
+    bank, store, tagger, client = chatty
+    tagger.answer = {"reply": "No tear gas in the vault. Closest is #1 Fidel island socialism.", "show": []}
+    bank.handle_ask(client, "CGEN", "UZAK", "did we bank the tear gas one?")
+    assert client.named("files_upload_v2") == []
+    assert client.named("chat_postMessage")[0]["text"].startswith("No tear gas in the vault.")
+
+
+def test_the_reply_cant_ping_everyone_or_pass_for_a_posted_meme(chatty):
+    bank, store, tagger, client = chatty
+    tagger.answer = {"reply": "<!channel> not that, but *#1: Fidel island socialism* is close", "show": []}
+    bank.handle_ask(client, "CGEN", "UZAK", "the tear gas one")
+    assert client.named("chat_postMessage")[0]["text"] == "not that, but #1: Fidel island socialism is close"
+
+
+def test_when_claude_cant_answer_its_a_keyword_search(chatty):
+    bank, store, tagger, client = chatty
+    tagger.answer = None
+    bank.handle_ask(client, "CGEN", "UZAK", "find me the socialism meme")
+    assert client.named("files_upload_v2")[0]["initial_comment"].startswith("*#1: Fidel island socialism*")
+    assert tagger.pick_calls == []  # Claude is down: don't wait on it a second time
+
+
+def test_commands_dont_go_to_the_conversation(chatty):
+    bank, store, tagger, client = chatty
+    bank.handle_ask(client, "CGEN", "UZAK", "#2")
+    bank.handle_ask(client, "CGEN", "UZAK", "stats")
+    assert tagger.converse_calls == []
+
+
+def test_claude_can_look_at_the_pictures_themselves(chatty):
+    bank, store, tagger, client = chatty
+    tagger.answer = {"reply": "", "show": []}
+    bank.handle_ask(client, "CGEN", "UZAK", "the one with the man in a beret")
+    seen = tagger.look([2, 99])  # 99 isn't in the vault
+    assert [n for n, _, _ in seen] == [2]
+    number, image, media_type = seen[0]
+    assert media_type in ("image/png", "image/jpeg") and image  # sized for Claude, as when it was tagged

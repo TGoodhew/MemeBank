@@ -12,9 +12,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from . import images
-from .search import search
+from .search import MAX_CATALOGUE, keyword_rank, search
 from .store import Meme
-from .tagger import Tags, clean_tags
+from .tagger import MAX_SHOWN, Tags, clean_tags
 from .triggers import NUMBERED, Command, hashtags_as_words, looks_like_instruction, parse_command, split_tags, usage
 
 log = logging.getLogger(__name__)
@@ -30,6 +30,7 @@ HELP = """*The Meme Bank* :bank:
 *Withdraw:* start a message with "hey meme bank," then ask:
 • `hey meme bank, find me the France meme`
 • `hey meme bank, what have you got on Mondays?`
+• or ask like you'd ask a person: `did we bank the one where…?`  ·  `show us all those so we can choose` (I read the last few messages, so "those" works)
 • `hey meme bank, #12`  ·  `random`  ·  `stats`
 • `hey meme bank, tag #12 names, in-jokes` or `add #tooReal to #12` (anyone; `untag #12 word` for the poster or a bank manager)  ·  `retag #12` (Claude again)
 • `hey meme bank, forget #12` (asks a bank manager to remove it; they decide, and `restore #12` undoes it)
@@ -289,9 +290,12 @@ class MemeBank:
         return f"{name} {target} {quoted}"
 
     def handle_ask(self, client, channel: str, user: str, rest: str, thread_ts: str | None = None,
-                   about: int | None = None, cmd: Command | None = None) -> Command:
+                   about: int | None = None, cmd: Command | None = None, said: str = "",
+                   conversation: list[str] | None = None) -> Command:
         """about: the meme the conversation is about (the meme in this thread, or a DM's last deposit), which is what
-        "tag it ..." or "forget this" without a number mean. cmd: what rest means, if understand() has already said."""
+        "tag it ..." or "forget this" without a number mean. cmd: what rest means, if understand() has already said.
+        said: the whole message as written, mentions and all; conversation: the messages just before it, oldest first
+        ("<@U1>: text"), so a question that isn't a command is answered knowing what "those" or "that one" are."""
         cmd = cmd or self.understand(rest)
         if cmd.name == "clarify":  # Claude wasn't sure what was meant
             self._say(client, channel, f"Did you mean `hey meme bank, {cmd.query}`?", thread_ts)
@@ -315,7 +319,7 @@ class MemeBank:
         elif cmd.name == "stats":
             self._say(client, channel, self._stats(memes), thread_ts)
         else:
-            self._search(client, channel, cmd.query, memes, thread_ts)
+            self._answer(client, channel, user, cmd.query, said or rest, conversation or [], memes, thread_ts)
         return cmd
 
     def _numbered(self, client, channel, user, cmd: Command, thread_ts):
@@ -396,8 +400,43 @@ class MemeBank:
         else:
             self._retag(client, channel, meme, thread_ts)
 
-    def _search(self, client, channel, query, memes, thread_ts):
-        hits = search(query, memes, self.tagger)
+    def _answer(self, client, channel, user, query, message, conversation, memes, thread_ts):
+        """Anything that isn't a command: Claude reads it with the catalogue and the conversation before it, looks at
+        the pictures themselves if the answer turns on them, says something back and picks the memes to post (none,
+        one or several). If Claude can't be reached, it's the plain keyword search the bank fell back on before."""
+        converse = getattr(self.tagger, "converse", None)
+        if converse is None:
+            self._search(client, channel, query, memes, thread_ts)
+            return
+        pool = memes
+        if len(memes) > MAX_CATALOGUE:  # the best keyword matches, plus any meme the conversation names by number
+            named = {int(n) for n in re.findall(r"#(\d+)", " ".join([message, *conversation]))}
+            ranked = [m for _, m in keyword_rank(" ".join([message, *conversation]), memes)[:MAX_CATALOGUE]]
+            pool = sorted({m.number: m for m in ranked + [m for m in memes if m.number in named]}.values(),
+                          key=lambda m: m.number)
+        by_num = {m.number: m for m in memes}
+
+        def look(numbers: list[int]) -> list[tuple[int, bytes, str]]:
+            """The pictures Claude asks to see, sized for it; numbers not in the vault are left out."""
+            return [(n, *images.for_claude(self.store.get_image(by_num[n]))) for n in numbers if n in by_num]
+
+        try:
+            answer = converse(f"<@{user}>" if user else "Someone", message, conversation,
+                              [m.catalogue_line() for m in pool], look=look)
+        except Exception:  # noqa: BLE001
+            log.exception("Claude couldn't answer %r; searching by keyword instead", message)
+            self._search(client, channel, query, memes, thread_ts, ask_claude=False)
+            return
+        shown = [by_num[n] for n in answer["show"] if n in by_num][:MAX_SHOWN]
+        reply = tidy_reply(answer["reply"])
+        if shown:
+            self._post_memes(client, channel, shown, thread_ts, reply)
+        else:
+            self._say(client, channel, reply or f"Nothing in the vault for “{query}”. Sounds like a deposit opportunity.",
+                      thread_ts)
+
+    def _search(self, client, channel, query, memes, thread_ts, ask_claude: bool = True):
+        hits = search(query, memes, self.tagger if ask_claude else None)
         if not hits:
             self._say(client, channel, f"Nothing in the vault for “{query}”. Sounds like a deposit opportunity.", thread_ts)
             return
@@ -406,12 +445,16 @@ class MemeBank:
             others = "\nAlso in the vault: " + "  ·  ".join(f"#{m.number} {m.title}" for m in hits[1:])
         self._post_meme(client, channel, hits[0], thread_ts, extra=others)
 
-    def _retag(self, client, channel, meme: Meme, thread_ts):
-        data = self.store.get_image(meme)
-        small, small_type = images.for_claude(data)
+    def retag(self, meme: Meme) -> Meme:
+        """Claude catalogues the picture again: new title, description, text and tags. Tags people added stay."""
+        small, small_type = images.for_claude(self.store.get_image(meme))
         t = self.tagger.tag(small, small_type, meme.caption)
         meme.title, meme.description, meme.text_in_image, meme.tags = t.title, t.description, t.text_in_image, t.tags
         self.store.put(meme, None)
+        return meme
+
+    def _retag(self, client, channel, meme: Meme, thread_ts):
+        self.retag(meme)
         kept = f"\n(kept the tags people added: {', '.join(meme.extra_tags)})" if meme.extra_tags else ""
         self._say(client, channel, f"Re-tagged *#{meme.number}: {meme.title}*\n_{', '.join(meme.tags[:12])}_{kept}", thread_ts)
 
@@ -423,19 +466,44 @@ class MemeBank:
         return (f":bank: *{len(memes)} memes* on deposit.\nNewest: #{newest.number} {newest.title}\n"
                 f"Most common tags: {top}")
 
-    def _post_meme(self, client, channel, meme: Meme, thread_ts=None, lead: str = "", extra: str = ""):
+    @staticmethod
+    def _label(meme: Meme) -> str:
+        """How the bank names a meme it posts; slack_app.MEME_REF_RE reads "*#12:" back to know what "it" is."""
         who = f" deposited by <@{meme.posted_by}>" if meme.posted_by.startswith("U") else ""
-        n = meme.number
-        how = (f"\n_#{n} · add tags: `hey meme bank, tag #{n} …` (or in its thread, `hey meme bank, tag it …`)"
-               f" · ask to remove: `hey meme bank, forget #{n}`_")
-        comment = f"{lead + ' ' if lead else ''}*#{n}: {meme.title}*{who}{extra}{how}"
+        return f"*#{meme.number}: {meme.title}*{who}"
+
+    @staticmethod
+    def _how(n: int) -> str:
+        return (f"\n_#{n} · add tags: `hey meme bank, tag #{n} …` (or in its thread, `hey meme bank, tag it …`)"
+                f" · ask to remove: `hey meme bank, forget #{n}`_")
+
+    def _post_meme(self, client, channel, meme: Meme, thread_ts=None, lead: str = "", extra: str = ""):
+        comment = f"{lead + ' ' if lead else ''}{self._label(meme)}{extra}{self._how(meme.number)}"
+        self._upload(client, channel, [meme], thread_ts, comment)
+
+    def _post_memes(self, client, channel, memes: list[Meme], thread_ts=None, reply: str = ""):
+        """Claude's reply with the memes it picked, in one post: a line naming each, then how to tag or remove."""
+        labels = "\n".join(self._label(m) for m in memes)
+        if len(memes) == 1:
+            how = self._how(memes[0].number)
+        else:
+            n = memes[0].number
+            how = f"\n_add tags: `hey meme bank, tag #{n} …` · ask to remove: `hey meme bank, forget #{n}`_"
+        lead = f"{reply}\n" if reply else ""
+        self._upload(client, channel, memes, thread_ts, f"{lead}{labels}{how}")
+
+    def _upload(self, client, channel, memes: list[Meme], thread_ts, comment: str):
         try:
-            data = self.store.get_image(meme)
-            client.files_upload_v2(channel=channel, thread_ts=thread_ts, file=data,
-                                   filename=meme.blob_name, title=meme.title, initial_comment=comment)
+            files = [{"file": self.store.get_image(m), "filename": m.blob_name, "title": m.title} for m in memes]
+            if len(files) == 1:
+                client.files_upload_v2(channel=channel, thread_ts=thread_ts, initial_comment=comment, **files[0])
+            else:
+                client.files_upload_v2(channel=channel, thread_ts=thread_ts, initial_comment=comment,
+                                       file_uploads=files)
         except Exception:  # noqa: BLE001
-            log.exception("Upload failed for #%s, falling back to a link", meme.number)
-            self._say(client, channel, comment + (f"\n{meme.permalink}" if meme.permalink else ""), thread_ts)
+            log.exception("Upload failed for %s, falling back to links", [m.number for m in memes])
+            links = "\n".join(m.permalink for m in memes if m.permalink)
+            self._say(client, channel, comment + (f"\n{links}" if links else ""), thread_ts)
 
     def say(self, client, channel, text, thread_ts=None) -> bool:
         return self._say(client, channel, text, thread_ts)
@@ -449,6 +517,14 @@ class MemeBank:
         except Exception:  # noqa: BLE001
             log.exception("Couldn't post to %s", channel)
             return False
+
+
+def tidy_reply(text: str) -> str:
+    """Claude's reply, made safe to post: no @channel/@here/@everyone, and no "*#12: title*" label (the way the bank
+    names a meme it posts, so a thread would take a meme Claude only mentioned for the one "it" means)."""
+    text = re.sub(r"<!(?:channel|here|everyone)[^>]*>", "", text or "")
+    text = re.sub(r"\*(#\d+:[^*\n]*)\*", r"\1", text)
+    return text.strip()[:3000]
 
 
 def local_source_key(data: bytes) -> str:
