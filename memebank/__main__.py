@@ -6,6 +6,7 @@ import time
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 from .config import Config, load_env, make_store
+from .connection import ConnectionWatch, log_connection_details, restart_when_stuck
 from .core import MemeBank
 from .slack_app import build_app
 from .tagger import ClaudeTagger
@@ -22,8 +23,8 @@ class ConnectionDropsAreWarnings(logging.Filter):
     When Slack's WebSocket drops (it happens a few times a day), the client logs an ERROR for each failed
     ping until it reconnects by itself, usually within a minute. That set off the errors alert (deploy.ps1)
     with nothing broken. Each of those lines names the session ("(session id: ...)"), and a failed listener
-    or Slack API call doesn't, so those still log as ERROR. A connection that stays down is caught by the
-    gone-quiet alert instead.
+    or Slack API call doesn't, so those still log as ERROR. A connection that stays down restarts
+    the bot instead (connection.py).
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -40,15 +41,15 @@ def socket_mode_logger() -> logging.Logger:
     return logger
 
 
-def heartbeat_line(handler, store) -> str:
-    return f"Heartbeat: connected={handler.client.is_connected()}, {len(store.all())} memes"
+def heartbeat_line(watch, store) -> str:
+    return f"Heartbeat: connected={watch.connected()}, {len(store.all())} memes"
 
 
-def heartbeat(handler, store, first_after: float = 60, every: float = HEARTBEAT_SECONDS) -> None:
+def heartbeat(watch, store, first_after: float = 60, every: float = HEARTBEAT_SECONDS) -> None:
     time.sleep(first_after)  # give Socket Mode a moment to connect
     while True:
         try:
-            log.info(heartbeat_line(handler, store))
+            log.info(heartbeat_line(watch, store))
         except Exception:  # noqa: BLE001
             log.exception("Heartbeat failed")
         time.sleep(every)
@@ -69,7 +70,10 @@ def main() -> None:
     app = build_app(cfg, bank)
     log.info("Meme Bank open for business (%s storage, %d memes)", cfg.storage_backend, len(store.all()))
     handler = SocketModeHandler(app, cfg.slack_app_token, logger=socket_mode_logger())
-    threading.Thread(target=heartbeat, args=(handler, store), daemon=True, name="heartbeat").start()
+    log_connection_details(handler.client)
+    watch = ConnectionWatch(handler.client)
+    threading.Thread(target=restart_when_stuck, args=(watch,), daemon=True, name="connection-watch").start()
+    threading.Thread(target=heartbeat, args=(watch, store), daemon=True, name="heartbeat").start()
     handler.start()
 
 

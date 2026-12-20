@@ -103,7 +103,7 @@ A file that's already in the bank is recognised as a duplicate and skipped.
 
 - **Ship a code change:** merge it to `main`. The Tests workflow runs, then the Deploy workflow builds the image and moves the bot onto it. Watch it under the repo's *Actions* tab.
 - **Logs:** `az containerapp logs show -n memebank -g rg-memebank --follow`
-- **Alerts:** set `ALERT_EMAIL` in `.env` and the deploy adds email alerts for a crash loop, logged errors, and the bot going quiet (no connected heartbeat for 2 hours). See [docs/DEPLOY-AZURE.md](docs/DEPLOY-AZURE.md#9-day-to-day).
+- **Alerts:** set `ALERT_EMAIL` in `.env` and the deploy adds email alerts for a crash loop, logged errors, and the bot going quiet (no connected heartbeat for 2 hours). If the Slack connection stays down for 5 minutes, the bot restarts itself. See [docs/DEPLOY-AZURE.md](docs/DEPLOY-AZURE.md#9-day-to-day).
 - **Settings:** edit `.env` and re-run `deploy.ps1` from an up-to-date `main` (it rebuilds the image from your folder too). `ACK_MODE=reaction` makes it react with :bank: without replying in a thread. `DM_TAGS=off` stops the tag DM after each deposit. `MEME_CHANNEL_IDS` takes a comma-separated list if you want more channels.
 - **Models:** `TAG_MODEL` and `SEARCH_MODEL` default to `claude-sonnet-5-5`. Set either to `claude-haiku-5-5` for cheaper tagging or searching.
 - **Cost:** a container app with one small replica running all the time, a storage account holding a few MB, and possibly a Basic container registry created by the cloud build. Expect a few dollars to roughly $20 a month on the Azure side, so check Cost Management after the first week. Claude usage at a channel's meme rate is small: roughly a cent or two per deposit or search.
@@ -116,6 +116,7 @@ A file that's already in the bank is recognised as a duplicate and skipped.
 ```
 memebank/
   __main__.py   python -m memebank: settings, storage, Socket Mode, hourly heartbeat log line
+  connection.py notices when the Slack connection won't hold, logs why, and restarts the bot
   config.py     settings from environment variables / .env
   triggers.py   decides deposit vs ask-first vs question, parses commands
   core.py       deposits (download, dedupe, tag, store, acknowledge), "want me to bank it?" DMs, and answers

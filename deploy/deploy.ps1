@@ -193,8 +193,8 @@ if ($cfg['ALERT_EMAIL']) {
     if (Invoke-Az monitor metrics alert list --resource-group $ResourceGroup --query "[?name=='$AppName-restarts'].name" -o tsv) {
         Invoke-Az monitor metrics alert delete --name "$AppName-restarts" --resource-group $ResourceGroup | Out-Null
     }
-    # A crash loop (a bad or revoked token, a missing setting): one revision's container terminated again and again.
-    # Deploys don't log ContainerTerminated for the old revision, so this only counts real exits.
+    # A crash loop (a bad or revoked token, a missing setting, no Slack connection holding): one revision's
+    # container terminated again and again. Deploys don't log ContainerTerminated for the old revision, so this only counts real exits.
     $system = "ContainerAppSystemLogs_CL | where ContainerAppName_s == '$AppName' and Reason_s == 'ContainerTerminated'"
     Invoke-Az monitor scheduled-query create --name "$AppName-crashloop" --resource-group $ResourceGroup --scopes $workspace `
         --condition "count 'CrashLoops' > 0" --condition-query "CrashLoops=$system | summarize n=count() by RevisionName_s | where n >= 3" `
@@ -210,7 +210,7 @@ if ($cfg['ALERT_EMAIL']) {
         --window-size 15m --evaluation-frequency 15m --severity 2 --action-groups $group `
         --description "The Meme Bank logged an error. Look in Log stream or Log Analytics for ERROR lines." `
         --only-show-errors | Out-Null
-    # Hung, or connected to nothing: the bot logs "Heartbeat: connected=True" every hour while Slack is reachable.
+    # Hung, or connected to nothing: the bot logs "Heartbeat: connected=True" every hour while a Slack connection holds.
     Invoke-Az monitor scheduled-query create --name "$AppName-quiet" --resource-group $ResourceGroup --scopes $workspace `
         --condition "count 'Heartbeats' < 1" --condition-query "Heartbeats=$logs | where Log_s has 'Heartbeat: connected=True'" `
         --window-size 2h --evaluation-frequency 1h --severity 1 --action-groups $group `
