@@ -118,7 +118,7 @@ def slack_server(drop: bool):
 
 
 def run_against(server, seconds: float, after: float):
-    """The real Slack client and the real watch, sped up. Returns the watch and any exit codes."""
+    """The real Slack client and the real watch, sped up. Returns whether it ended up connected, and any exit codes."""
     client = SocketModeClient(app_token="xapp-test", ping_interval=0.1, logger=logging.getLogger("test.socket"),
                               web_client=WebClient(base_url=f"http://127.0.0.1:{server.server_port}/api/"))
     log_connection_details(client)
@@ -128,10 +128,12 @@ def run_against(server, seconds: float, after: float):
         client.connect()
         thread.start()
         thread.join(seconds)
-        return watch, exits
+        return watch.connected(), list(exits)
     finally:
         client.close()
         server.shutdown()
+        thread.join(after + 5)  # offline now, so it gives up by itself rather than running on into other tests
+        assert not thread.is_alive()
 
 
 @pytest.fixture(autouse=True)
@@ -141,17 +143,17 @@ def keep_logging_open(monkeypatch):
 
 def test_restarts_when_slack_drops_every_connection(caplog):
     caplog.set_level(logging.INFO, logger="memebank.connection")
-    watch, exits = run_against(slack_server(drop=True), seconds=20, after=2)
+    connected, exits = run_against(slack_server(drop=True), seconds=20, after=2)
     assert exits == [1]
-    assert not watch.connected()
+    assert not connected
     assert "No Slack connection has held" in caplog.text
 
 
 def test_leaves_a_good_connection_alone(caplog):
     caplog.set_level(logging.INFO, logger="memebank.connection")
-    watch, exits = run_against(slack_server(drop=False), seconds=4, after=2)
+    connected, exits = run_against(slack_server(drop=False), seconds=4, after=2)
     assert exits == []
-    assert watch.connected()
+    assert connected
     assert caplog.text.count("Slack said hello: num_connections=1") == 1
 
 
